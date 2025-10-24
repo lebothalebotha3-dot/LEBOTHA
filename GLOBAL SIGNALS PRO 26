@@ -1,0 +1,447 @@
+"""
+Global SIGNALS PRO 26 — Improved (more conservative entry & risk scaffolding)
+Note: This improves signal quality and risk controls — it DOES NOT guarantee 80-90% wins.
+Test extensively in paper/demo mode before live trading.
+Requires: pip install MetaTrader5 pandas numpy scikit-learn
+"""
+import time, math, os
+from datetime import datetime, timedelta
+import numpy as np
+import pandas as pd
+import MetaTrader5 as mt5
+import logging
+
+# ---------------------------
+# CONFIGURATION (tune carefully)
+# ---------------------------
+CONFIG = {
+    "BOT_NAME": "Global SIGNALS PRO 26 (Improved)",
+    "SYMBOL": "EURUSD",
+    "TIMEFRAME_LONG": mt5.TIMEFRAME_D1,
+    "TIMEFRAME_TRADE": mt5.TIMEFRAME_M15,
+    "LOT_MIN": 0.01,
+    "LOT_MAX": 2.0,
+    "RISK_PER_TRADE": 0.01,          # 1% risk
+    "MAX_DAILY_LOSS": 0.03,         # stop trading for the day after 3% loss
+    "MAX_CONSECUTIVE_LOSSES": 3,
+    "MAGIC": 2626,
+    "SL_MULTIPLIER_ATR": 1.25,      # slightly tighter SL
+    "TP_RR": 2.0,
+    "PARTIAL_CLOSE_RATIO": 0.5,
+    "TRADE_INTERVAL_SEC": 60,
+    "MAX_POSITIONS": 1,             # be conservative: single position
+    "MIN_ADX": 28,                  # stronger trend required
+    "ATR_PERIOD": 14,
+    "ADX_PERIOD": 14,
+    "EMA_SHORT": 50,
+    "EMA_LONG": 200,
+    "EMA_TRAIL": 20,
+    "RSI_PERIOD": 14,
+    "MACD_FAST": 12,
+    "MACD_SLOW": 26,
+    "MACD_SIGNAL": 9,
+    "OBV_WINDOW": 14,
+    "AI_PROB_THRESHOLD": 0.75,      # require AI/stat model probability
+    "SCORE_THRESHOLD": 4,           # require score >= this (out of ~6)
+    "PAPER_MODE": True,             # if True, do not send real orders; only simulate/log
+    "DEBUG": True,
+    "TRADE_SESSIONS": [("07:00","16:00")],  # UTC-ish session windows to allow trading
+    "MAX_DAILY_TRADES": 3,
+    "SPREAD_PIPS_MAX": 2.0          # skip trade if spread exceeds this (in pips)
+}
+
+# logging
+logger = logging.getLogger(CONFIG['BOT_NAME'])
+logger.setLevel(logging.DEBUG if CONFIG['DEBUG'] else logging.INFO)
+handler = logging.StreamHandler()
+formatter = logging.Formatter('%(asctime)s %(levelname)s: %(message)s')
+handler.setFormatter(formatter)
+logger.handlers.clear()
+logger.addHandler(handler)
+
+# ensure logs dir
+os.makedirs("logs", exist_ok=True)
+
+# ---------------------------
+# MT5 Utilities
+# ---------------------------
+def mt5_initialize():
+    if not mt5.initialize():
+        logger.error("MT5 initialize() failed: %s", mt5.last_error())
+        raise SystemExit("MT5 initialize failed")
+    logger.info("MT5 initialized")
+
+def mt5_shutdown():
+    try:
+        mt5.shutdown()
+    except Exception:
+        pass
+
+def get_account_info():
+    return mt5.account_info()
+
+def symbol_tick(symbol):
+    return mt5.symbol_info_tick(symbol)
+
+# ---------------------------
+# Indicators (same as before)
+# ---------------------------
+def ema(series, period):
+    return series.ewm(span=period, adjust=False).mean()
+
+def atr(df, period=14):
+    high = df['high']; low = df['low']; close = df['close']
+    prev_close = close.shift(1)
+    tr1 = high - low
+    tr2 = (high - prev_close).abs()
+    tr3 = (low - prev_close).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    return tr.rolling(window=period, min_periods=1).mean()
+
+def rsi(series, period=14):
+    delta = series.diff(); up = delta.clip(lower=0); down = -delta.clip(upper=0)
+    ma_up = up.ewm(alpha=1/period, adjust=False).mean(); ma_down = down.ewm(alpha=1/period, adjust=False).mean()
+    rs = ma_up / (ma_down + 1e-9)
+    return 100 - (100 / (1 + rs))
+
+def macd(series, fast=12, slow=26, signal=9):
+    ema_fast = series.ewm(span=fast, adjust=False).mean(); ema_slow = series.ewm(span=slow, adjust=False).mean()
+    macd_line = ema_fast - ema_slow; signal_line = macd_line.ewm(span=signal, adjust=False).mean()
+    hist = macd_line - signal_line
+    return macd_line, signal_line, hist
+
+def adx(df, period=14):
+    high = df['high']; low = df['low']; close = df['close']
+    plus_dm = high.diff(); minus_dm = -low.diff()
+    plus_dm = plus_dm.where((plus_dm > minus_dm) & (plus_dm > 0), 0.0)
+    minus_dm = minus_dm.where((minus_dm > plus_dm) & (minus_dm > 0), 0.0)
+    tr = pd.concat([(high - low).abs(), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
+    atr_val = tr.rolling(window=period, min_periods=1).mean()
+    plus_di = 100 * (plus_dm.rolling(window=period, min_periods=1).sum() / (atr_val + 1e-9))
+    minus_di = 100 * (minus_dm.rolling(window=period, min_periods=1).sum() / (atr_val + 1e-9))
+    dx = 100 * (abs(plus_di - minus_di) / (plus_di + minus_di + 1e-9))
+    return dx.rolling(window=period, min_periods=1).mean()
+
+def obv(df):
+    obv = [0]
+    for i in range(1, len(df)):
+        if df['close'].iloc[i] > df['close'].iloc[i - 1]:
+            obv.append(obv[-1] + df['tick_volume'].iloc[i])
+        elif df['close'].iloc[i] < df['close'].iloc[i - 1]:
+            obv.append(obv[-1] - df['tick_volume'].iloc[i])
+        else:
+            obv.append(obv[-1])
+    return pd.Series(obv, index=df.index)
+
+# ---------------------------
+# Enhanced signal scoring and AI placeholder
+# ---------------------------
+def compute_indicators(df_long, df_trade):
+    df_long = df_long.copy()
+    df_long['ema_long'] = ema(df_long['close'], CONFIG['EMA_LONG'])
+    df_long['ema_short'] = ema(df_long['close'], CONFIG['EMA_SHORT'])
+    df_long['adx'] = adx(df_long, CONFIG['ADX_PERIOD'])
+
+    df = df_trade.copy()
+    df['ema_long'] = ema(df['close'], CONFIG['EMA_LONG'])
+    df['ema_short'] = ema(df['close'], CONFIG['EMA_SHORT'])
+    df['ema_trail'] = ema(df['close'], CONFIG['EMA_TRAIL'])
+    df['atr'] = atr(df, CONFIG['ATR_PERIOD'])
+    df['rsi'] = rsi(df['close'], CONFIG['RSI_PERIOD'])
+    df['macd_line'], df['macd_signal'], df['macd_hist'] = macd(df['close'], CONFIG['MACD_FAST'], CONFIG['MACD_SLOW'], CONFIG['MACD_SIGNAL'])
+    df['obv'] = obv(df)
+    df['obv_sma'] = df['obv'].rolling(window=CONFIG['OBV_WINDOW'], min_periods=1).mean()
+    df['adx'] = adx(df, CONFIG['ADX_PERIOD'])
+
+    last_long = df_long.iloc[-1]
+    trend_bias = "neutral"
+    if (last_long['close'] > last_long['ema_long']) and (last_long['adx'] > CONFIG['MIN_ADX']):
+        trend_bias = "long"
+    elif (last_long['close'] < last_long['ema_long']) and (last_long['adx'] > CONFIG['MIN_ADX']):
+        trend_bias = "short"
+
+    return df, trend_bias
+
+# Dummy AI model scaffold (replace with real trained model)
+class DummyModel:
+    def predict_proba(self, X):
+        # X: n x f array -> return probability for class 1
+        X = np.asarray(X)
+        base = 0.5 + 0.001 * X.sum(axis=1)
+        return np.vstack([1-base, base]).T
+
+AI_MODEL = DummyModel()
+
+def ai_prob(row):
+    # prepare simple features
+    feat = np.array([[row['macd_hist'], row['rsi']-50, row['obv'] - row['obv_sma'], row['atr']]])
+    try:
+        p = AI_MODEL.predict_proba(feat)[0][1]
+    except Exception:
+        p = 0.5
+    return float(p)
+
+def session_allows_trade(now_utc):
+    # simple session check: allow if within any configured time window (UTC)
+    tstr = now_utc.strftime("%H:%M")
+    for start, end in CONFIG['TRADE_SESSIONS']:
+        if start <= tstr <= end:
+            return True
+    return False
+
+def spread_ok(symbol):
+    tick = symbol_tick(symbol)
+    if tick is None:
+        return False
+    # compute pip depending on pair
+    if "JPY" in symbol:
+        pip = 0.01
+    else:
+        pip = 0.0001
+    spread = (tick.ask - tick.bid) / pip
+    return spread <= CONFIG['SPREAD_PIPS_MAX']
+
+def compute_entry_score(df):
+    # last bar scoring
+    i = len(df) - 1
+    if i < 1:
+        return 0
+    row = df.iloc[i]; prev = df.iloc[i-1]
+    score = 0
+    # trend: price above/below EMA long
+    if row['close'] > row['ema_long']:
+        score += 1
+    if (row['macd_line'] > row['macd_signal']) and (prev['macd_line'] <= prev['macd_signal']):
+        score += 1
+    if row['rsi'] > 50:
+        score += 1
+    if row['obv'] > row['obv_sma']:
+        score += 1
+    # candle pattern
+    body = abs(row['close'] - row['open'])
+    prev_body = abs(prev['close'] - prev['open'])
+    if (row['close'] > row['open']) and (body > prev_body) and (row['open'] < prev['close']):
+        score += 1
+    # ADX presence (strong trend)
+    if row['adx'] > CONFIG['MIN_ADX']:
+        score += 1
+    return score
+
+# ---------------------------
+# Orders, sizing, logging
+# ---------------------------
+def calculate_volume(account_balance, price, stop_price):
+    info = mt5.symbol_info(CONFIG['SYMBOL'])
+    stop_dist = abs(price - stop_price)
+    if stop_dist <= 0:
+        return CONFIG['LOT_MIN']
+    # assume pip size
+    if "JPY" in CONFIG['SYMBOL']:
+        pip = 0.01
+    else:
+        pip = 0.0001
+    stop_pips = stop_dist / pip
+    risk_amount = account_balance * CONFIG['RISK_PER_TRADE']
+    # conservative pip value per lot
+    pip_value_per_lot = 10.0
+    try:
+        lots = risk_amount / (stop_pips * pip_value_per_lot)
+    except Exception:
+        lots = CONFIG['LOT_MIN']
+    lots = max(CONFIG['LOT_MIN'], min(CONFIG['LOT_MAX'], round(lots, 2)))
+    return lots
+
+def send_order(symbol, order_type, volume, price, sl, tp):
+    if CONFIG['PAPER_MODE']:
+        # log simulated order
+        res = {"simulated": True, "symbol": symbol, "type": order_type, "volume": volume, "price": price, "sl": sl, "tp": tp}
+        logger.info("PAPER MODE ORDER: %s", res)
+        return res
+    else:
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": volume,
+            "type": order_type,
+            "price": price,
+            "sl": sl,
+            "tp": tp,
+            "deviation": 20,
+            "magic": CONFIG['MAGIC'],
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_RETURN,
+        }
+        result = mt5.order_send(request)
+        return result
+
+def log_trade(trade):
+    # append to CSV log
+    cols = ['timestamp','symbol','type','entry','sl','tp','volume','reason','ai_prob','score']
+    file = "logs/trades_log.csv"
+    exists = os.path.exists(file)
+    df = pd.DataFrame([trade])
+    df.to_csv(file, mode='a', header=not exists, index=False)
+
+# ---------------------------
+# Core enhanced decision
+# ---------------------------
+def decide_and_place(df_long, df_trade, account_balance, stats):
+    # df_trade must contain indicators
+    score = compute_entry_score(df_trade)
+    now_utc = datetime.utcnow()
+    if not session_allows_trade(now_utc):
+        if CONFIG['DEBUG']: logger.debug("Outside trading sessions.")
+        return None
+
+    # Check spread
+    if not spread_ok(CONFIG['SYMBOL']):
+        if CONFIG['DEBUG']: logger.debug("Spread too high — skip entry.")
+        return None
+
+    i = len(df_trade)-1
+    row = df_trade.iloc[i]; prev = df_trade.iloc[i-1]
+    # determine directional bias using long timeframe bias logic
+    trend_bias = "neutral"
+    last_long = df_long.iloc[-1]
+    if (last_long['close'] > last_long['ema_long']) and (last_long['adx'] > CONFIG['MIN_ADX']):
+        trend_bias = "long"
+    elif (last_long['close'] < last_long['ema_long']) and (last_long['adx'] > CONFIG['MIN_ADX']):
+        trend_bias = "short"
+
+    # Require strong score and AI prob
+    ai_p = ai_prob(row)
+    if CONFIG['DEBUG']:
+        logger.debug("Score=%s, AI_prob=%.3f, trend_bias=%s", score, ai_p, trend_bias)
+
+    # Strict entry rules:
+    # - trend bias required
+    # - score >= threshold
+    # - ai_prob >= threshold
+    if trend_bias == "long" and score >= CONFIG['SCORE_THRESHOLD'] and ai_p >= CONFIG['AI_PROB_THRESHOLD']:
+        # compute SL/TP
+        atr_val = max(row['atr'], 1e-6)
+        sl = row['close'] - CONFIG['SL_MULTIPLIER_ATR'] * atr_val
+        tp = row['close'] + CONFIG['TP_RR'] * (row['close'] - sl)
+        # volume
+        lots = calculate_volume(account_balance, row['close'], sl)
+        # enforce daily/consecutive loss checks from stats
+        if stats.get('daily_loss_pct',0) >= CONFIG['MAX_DAILY_LOSS']:
+            logger.warning("Daily loss limit reached — skipping new trades for today.")
+            return None
+        if stats.get('consecutive_losses',0) >= CONFIG['MAX_CONSECUTIVE_LOSSES']:
+            logger.warning("Consecutive losses limit reached — skipping entry.")
+            return None
+        # place order
+        tick = symbol_tick(CONFIG['SYMBOL'])
+        price = tick.ask if tick else row['close']
+        res = send_order(CONFIG['SYMBOL'], mt5.ORDER_TYPE_BUY, lots, price, round(sl,5), round(tp,5))
+        trade = {"timestamp": datetime.utcnow().isoformat(), "symbol": CONFIG['SYMBOL'], "type": "buy",
+                 "entry": price, "sl": round(sl,5), "tp": round(tp,5), "volume": lots,
+                 "reason": "ensemble+ai", "ai_prob": ai_p, "score": score}
+        log_trade(trade)
+        return trade
+
+    if trend_bias == "short" and score >= CONFIG['SCORE_THRESHOLD'] and ai_p >= CONFIG['AI_PROB_THRESHOLD']:
+        atr_val = max(row['atr'], 1e-6)
+        sl = row['close'] + CONFIG['SL_MULTIPLIER_ATR'] * atr_val
+        tp = row['close'] - CONFIG['TP_RR'] * (sl - row['close'])
+        lots = calculate_volume(account_balance, row['close'], sl)
+        if stats.get('daily_loss_pct',0) >= CONFIG['MAX_DAILY_LOSS']:
+            logger.warning("Daily loss limit reached — skipping new trades for today.")
+            return None
+        if stats.get('consecutive_losses',0) >= CONFIG['MAX_CONSECUTIVE_LOSSES']:
+            logger.warning("Consecutive losses limit reached — skipping entry.")
+            return None
+        tick = symbol_tick(CONFIG['SYMBOL'])
+        price = tick.bid if tick else row['close']
+        res = send_order(CONFIG['SYMBOL'], mt5.ORDER_TYPE_SELL, lots, price, round(sl,5), round(tp,5))
+        trade = {"timestamp": datetime.utcnow().isoformat(), "symbol": CONFIG['SYMBOL'], "type": "sell",
+                 "entry": price, "sl": round(sl,5), "tp": round(tp,5), "volume": lots,
+                 "reason": "ensemble+ai", "ai_prob": ai_p, "score": score}
+        log_trade(trade)
+        return trade
+
+    return None
+
+# ---------------------------
+# Risk state tracking
+# ---------------------------
+def update_stats_from_trade(stats, trade_result):
+    # trade_result is a dict with pnl and timestamp; update daily loss and consecutive losses
+    if trade_result is None:
+        return stats
+    pnl = trade_result.get('pnl', 0)
+    stats['equity'] = stats.get('equity', 10000.0) + pnl
+    stats['trades'] = stats.get('trades', 0) + 1
+    if pnl < 0:
+        stats['consecutive_losses'] = stats.get('consecutive_losses', 0) + 1
+    else:
+        stats['consecutive_losses'] = 0
+    # recompute daily loss pct roughly (persisted store is better)
+    starting = stats.get('starting_balance', 10000.0)
+    stats['daily_loss_pct'] = max(0.0, (starting - stats['equity']) / starting)
+    return stats
+
+# ---------------------------
+# Main loop (paper/demo by default)
+# ---------------------------
+def main_loop():
+    mt5_initialize()
+    try:
+        acc = get_account_info()
+        if acc is None:
+            logger.error("No account info, abort.")
+            return
+        logger.info("Account login=%s balance=%s", acc.login, acc.balance)
+        # lightweight stats
+        stats = {"equity": acc.balance if acc else 10000.0, "starting_balance": acc.balance if acc else 10000.0,
+                 "consecutive_losses": 0, "daily_loss_pct": 0.0, "trades":0}
+        # daily reset housekeeping
+        last_day = datetime.utcnow().date()
+
+        while True:
+            try:
+                # daily reset
+                now = datetime.utcnow()
+                if now.date() != last_day:
+                    stats['starting_balance'] = stats['equity']
+                    stats['daily_loss_pct'] = 0.0
+                    stats['trades_today'] = 0
+                    last_day = now.date()
+
+                # get data
+                df_long = get_rates_local(CONFIG['SYMBOL'], CONFIG['TIMEFRAME_LONG'], 400)
+                df_trade = get_rates_local(CONFIG['SYMBOL'], CONFIG['TIMEFRAME_TRADE'], 400)
+                if df_long is None or df_trade is None:
+                    logger.warning("No data; sleeping.")
+                    time.sleep(CONFIG['TRADE_INTERVAL_SEC'])
+                    continue
+
+                df_trade_ind, _ = compute_indicators(df_long, df_trade)
+                trade = decide_and_place(df_long, df_trade_ind, stats['equity'], stats)
+                # in PAPER_MODE we don't get real pnl; in live you must parse order events
+                if trade:
+                    logger.info("Placed trade (paper=%s): %s", CONFIG['PAPER_MODE'], trade)
+                    stats['trades_today'] = stats.get('trades_today',0) + 1
+                    stats['trades'] = stats.get('trades',0) + 1
+
+                # here you would fetch positions and update stats based on real fills
+                time.sleep(CONFIG['TRADE_INTERVAL_SEC'])
+            except Exception as e:
+                logger.exception("Main loop error: %s", e)
+                time.sleep(CONFIG['TRADE_INTERVAL_SEC'])
+    finally:
+        mt5_shutdown()
+
+# lightweight data getter using MT5; returns pandas df or None
+def get_rates_local(symbol, timeframe, n):
+    utc_from = datetime.now() - timedelta(days=365*5)
+    rates = mt5.copy_rates_from(symbol, timeframe, utc_from, n)
+    if rates is None or len(rates)==0:
+        return None
+    df = pd.DataFrame(rates)
+    df['time'] = pd.to_datetime(df['time'], unit='s')
+    return df
+
+if __name__ == "__main__":
+    main_loop()
